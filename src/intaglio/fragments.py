@@ -899,7 +899,7 @@ def compute_gene_activity(
             st_c = st_c[ord_c]
             en_c = st_c + dataset.leaf_width_bp[lidx].astype(np.int64)
             mid_c = st_c + ((en_c - st_c) >> 1)
-            chr_l[cid] = (lidx, st_c, np.maximum.accumulate(en_c), mid_c)
+            chr_l[cid] = (lidx, st_c, en_c, np.maximum.accumulate(en_c), mid_c)
 
     has_body = include_gene_body and {"gene_start", "gene_end"}.issubset(tss_df.columns)
     has_strand = "strand" in tss_df.columns
@@ -911,7 +911,7 @@ def compute_gene_activity(
         if ch not in chr_to_cid or chr_to_cid[ch] not in chr_l:
             continue
         cid = chr_to_cid[ch]
-        lidx, st_c, pmax_e, mid_c = chr_l[cid]
+        lidx, st_c, en_c, pmax_e, mid_c = chr_l[cid]
         tpos = int(row.tss)
         strand = str(getattr(row, "strand", "+")) if has_strand else "+"
         if has_body:
@@ -927,12 +927,15 @@ def compute_gene_activity(
         i1 = int(np.searchsorted(st_c, w_hi, side="left"))
         if i1 <= i0:
             continue
+        sel = i0 + np.flatnonzero(en_c[i0:i1] > w_lo)
+        if sel.size == 0:
+            continue
         gid = len(gene_names)
         gene_names.append(str(row.gene_name))
-        dists = np.abs(mid_c[i0:i1] - tpos).astype(np.float64)
-        w = np.exp(-dists / max(float(decay_bp), 1.0)) if has_body else np.ones(i1 - i0, dtype=np.float64)
-        rows_m.append(lidx[i0:i1].astype(np.int32))
-        cols_m.append(np.full(i1 - i0, gid, dtype=np.int32))
+        dists = np.abs(mid_c[sel] - tpos).astype(np.float64)
+        w = np.exp(-dists / max(float(decay_bp), 1.0)) if has_body else np.ones(sel.size, dtype=np.float64)
+        rows_m.append(lidx[sel].astype(np.int32))
+        cols_m.append(np.full(sel.size, gid, dtype=np.int32))
         vals_m.append(w.astype(np.float32))
 
     if not gene_names:

@@ -1469,3 +1469,38 @@ def test_v040_censored_poisson_null_and_streaming_store_chunks():
         e_ld = intaglio.IntaglioEmbedding.load(mp)
         assert float(np.max(np.abs(e_ld.transform(X_m) - e_st.embedding))) < 1e-4
 
+
+def test_gene_activity_excludes_disjoint_nested_regions():
+    """compute_gene_activity must filter candidate interval slices by each region's own end > w_lo,
+    excluding disjoint nested regions behind an earlier wider interval in both promoter and body modes."""
+    X = sp.csr_matrix([[2, 7, 13, 3, 19], [4, 11, 17, 5, 23]], dtype=np.float32)
+    chroms = ["chr1"] * 5
+    starts = [100, 200, 750, 860, 900]
+    widths = [1500, 50, 50, 20, 50]
+    tss = pd.DataFrame({
+        "chrom": ["chr1"],
+        "tss": [850],
+        "gene_name": ["g"],
+        "gene_start": [850],
+        "gene_end": [895],
+        "strand": ["+"],
+    })
+    with tempfile.TemporaryDirectory() as td:
+        datasets = [
+            intaglio.from_tile_matrix(X, chroms, starts, widths, min_leaf_count=1),
+            intaglio.from_tile_matrix(
+                X, chroms, starts, widths, min_leaf_count=1, store_dir=Path(td) / "ga_store",
+            ),
+        ]
+        for ds in datasets:
+            for body in (False, True):
+                result, names = intaglio.compute_gene_activity(
+                    ds, tss, upstream_bp=50, downstream_bp=50,
+                    include_gene_body=body, decay_bp=100.0,
+                )
+                weight = np.exp(-20.0 / 100.0) if body else 1.0
+                assert names == ["g"]
+                np.testing.assert_allclose(
+                    result.toarray(), [[2.0 + 3.0 * weight], [4.0 + 5.0 * weight]], rtol=1e-6,
+                )
+
