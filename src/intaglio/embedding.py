@@ -192,6 +192,7 @@ def _build_batch_gc_basis(
     n_gc_bins: int,
     h_bins: np.ndarray,
     pi_global: np.ndarray,
+    batch_feat_counts: Optional[Sequence[np.ndarray]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Extend partition-of-unity null basis from GC_bin to (batch x GC_bin) with zero new constants.
 
@@ -209,8 +210,11 @@ def _build_batch_gc_basis(
     feat_ar = np.arange(n_feat)
     for g in range(n_batches):
         m_g = batch_codes == g
-        ind_g = m_g.astype(np.float64)
-        cnt_g = np.asarray(ind_g @ X_csr).ravel().astype(np.float64)
+        if batch_feat_counts is not None:
+            cnt_g = np.asarray(batch_feat_counts[g], dtype=np.float64)
+        else:
+            ind_g = m_g.astype(np.float64)
+            cnt_g = np.asarray(ind_g @ X_csr).ravel().astype(np.float64)
         tot_g = float(cnt_g.sum())
         pi_g = (cnt_g / tot_g) if tot_g > 0.0 else pi_global
         off = g * n_gc_bins
@@ -1103,8 +1107,14 @@ class IntaglioEmbedding:
     knn_indices: Optional[np.ndarray] = None
     knn_log_bf: Optional[np.ndarray] = None
     batch_names: Optional[np.ndarray] = None
+    batch_bg_hist_w: Optional[np.ndarray] = None
     sat_log_n_grid: Optional[np.ndarray] = None
     sat_a_grid: Optional[np.ndarray] = None
+    sat_batch_ids: Optional[np.ndarray] = None
+    sat_batch_grid_splits: Optional[np.ndarray] = None
+    sat_batch_rank_splits: Optional[np.ndarray] = None
+    sat_batch_log_n_grid: Optional[np.ndarray] = None
+    sat_batch_a_grid: Optional[np.ndarray] = None
 
     @property
     def rank(self) -> int:
@@ -1139,53 +1149,130 @@ class IntaglioEmbedding:
         cell_gc_eta: Optional[np.ndarray] = None,
         batch_labels: Optional[Sequence[str]] = None,
     ) -> np.ndarray:
-        """Zero-drift online projection of unseen cells onto the frozen reference operator."""
+        """Zero-drift online projection of unseen cells onto the frozen reference operator.
+
+        In multi-batch models with ``batch_bg_hist_w``, ``cell_gc_eta`` is interpreted relative
+        to each cell's batch GC baseline rather than the pooled global baseline.
+        """
         Xf = self._map_input_to_selected(X_new)
         n_new = Xf.shape[0]
         K = self.rank
         if K == 0:
             return np.zeros((n_new, 0), dtype=np.float32)
 
-        if cell_gc_eta is None:
-            if self.bg_hist_w.size <= 1:
-                eta = np.zeros((n_new, 3), dtype=np.float64)
-            else:
-                Q = _eval_stieltjes_deg2(self.feat_gc, tuple(self.stieltjes_params.tolist()))
-                w_f = self.bg_leaf_w.astype(np.float64)
-                n_bg = np.asarray(Xf @ w_f).ravel().astype(np.float64)
-                cell_Q = np.asarray(Xf @ (w_f[:, None] * Q), dtype=np.float64)
-                cell_mean = cell_Q / np.maximum(n_bg[:, None], 1.0)
-                eta = _solve_exp_family_gc_mle(cell_mean, n_bg, self.bg_hist_w, self.bg_hist_Q, apply_js_shrinkage=True)
-        else:
-            eta = np.asarray(cell_gc_eta, dtype=np.float64)
+        has_multi_batch = (
+            self.batch_names is not None
+            and self.batch_names.size > 1
+            and self.gc_bin_mass.ndim == 2
+        )
+        has_gc_basis = self.bg_hist_w.size > 1
+        cell_mean = None
+        n_bg = None
+        if cell_gc_eta is None and has_gc_basis:
+            Q = _eval_stieltjes_deg2(self.feat_gc, tuple(self.stieltjes_params.tolist()))
+            w_f = self.bg_leaf_w.astype(np.float64)
+            n_bg = np.asarray(Xf @ w_f).ravel().astype(np.float64)
+            cell_Q = np.asarray(Xf @ (w_f[:, None] * Q), dtype=np.float64)
+            cell_mean = cell_Q / np.maximum(n_bg[:, None], 1.0)
 
-        h_bins = eval_gc_bin_tilts(eta, self.bg_hist_Q)
-        if self.batch_names is not None and self.batch_names.size > 1 and self.gc_bin_mass.ndim == 2:
+        if has_multi_batch:
             n_b = int(self.batch_names.size)
             n_gcb = int(self.bg_hist_Q.shape[0])
             alpha_gc = np.zeros((n_new, n_b * n_gcb), dtype=np.float32)
+            has_batch_hw = (
+                self.batch_bg_hist_w is not None
+                and self.batch_bg_hist_w.ndim == 2
+                and self.batch_bg_hist_w.shape == (n_b, n_gcb)
+            )
             if batch_labels is not None:
                 b2i = {str(b): i for i, b in enumerate(self.batch_names.tolist())}
-                bl_arr = np.asarray(batch_labels, dtype=str)
-                for i_c in range(n_new):
-                    g = b2i.get(str(bl_arr[i_c]), -1)
-                    if g >= 0:
-                        alpha_gc[i_c, g * n_gcb : (g + 1) * n_gcb] = _compute_cell_gc_coeffs(h_bins[i_c : i_c + 1], self.gc_bin_mass[g])[0]
-                    else:
-                        # Unseen batch: average uniformly across reference batches
-                        w_u = 1.0 / float(n_b)
-                        for g2 in range(n_b):
-                            alpha_gc[i_c, g2 * n_gcb : (g2 + 1) * n_gcb] = w_u * _compute_cell_gc_coeffs(h_bins[i_c : i_c + 1], self.gc_bin_mass[g2])[0]
+                bl_arr = np.asarray(batch_labels, dtype=str).ravel()
+                if bl_arr.size != n_new:
+                    raise ValueError(f"batch_labels length {bl_arr.size} != n_new {n_new}.")
+                g_codes = np.array([b2i.get(str(b), -1) for b in bl_arr], dtype=np.int32)
             else:
+                g_codes = np.full(n_new, -1, dtype=np.int32)
+
+            if cell_gc_eta is not None:
+                h_bins_all = eval_gc_bin_tilts(np.asarray(cell_gc_eta, dtype=np.float64), self.bg_hist_Q)
+            elif not has_gc_basis:
+                h_bins_all = eval_gc_bin_tilts(np.zeros((n_new, 3), dtype=np.float64), self.bg_hist_Q)
+            elif not has_batch_hw:
+                eta_glob = _solve_exp_family_gc_mle(cell_mean, n_bg, self.bg_hist_w, self.bg_hist_Q, apply_js_shrinkage=True)
+                h_bins_all = eval_gc_bin_tilts(eta_glob, self.bg_hist_Q)
+            else:
+                h_bins_all = None
+
+            for g in range(n_b):
+                m_g = g_codes == g
+                if not np.any(m_g):
+                    continue
+                if h_bins_all is not None:
+                    h_g = h_bins_all[m_g]
+                else:
+                    eta_g = _solve_exp_family_gc_mle(
+                        cell_mean[m_g], n_bg[m_g], self.batch_bg_hist_w[g], self.bg_hist_Q, apply_js_shrinkage=True
+                    )
+                    h_g = eval_gc_bin_tilts(eta_g, self.bg_hist_Q)
+                alpha_gc[m_g, g * n_gcb : (g + 1) * n_gcb] = _compute_cell_gc_coeffs(h_g, self.gc_bin_mass[g])
+
+            m_unseen = g_codes < 0
+            if np.any(m_unseen):
                 w_u = 1.0 / float(n_b)
                 for g2 in range(n_b):
-                    alpha_gc[:, g2 * n_gcb : (g2 + 1) * n_gcb] = w_u * _compute_cell_gc_coeffs(h_bins, self.gc_bin_mass[g2])
+                    if h_bins_all is not None:
+                        h_u = h_bins_all[m_unseen]
+                    else:
+                        eta_u = _solve_exp_family_gc_mle(
+                            cell_mean[m_unseen], n_bg[m_unseen], self.batch_bg_hist_w[g2], self.bg_hist_Q, apply_js_shrinkage=True
+                        )
+                        h_u = eval_gc_bin_tilts(eta_u, self.bg_hist_Q)
+                    alpha_gc[m_unseen, g2 * n_gcb : (g2 + 1) * n_gcb] = w_u * _compute_cell_gc_coeffs(h_u, self.gc_bin_mass[g2])
         else:
+            if cell_gc_eta is not None:
+                eta = np.asarray(cell_gc_eta, dtype=np.float64)
+            elif not has_gc_basis:
+                eta = np.zeros((n_new, 3), dtype=np.float64)
+            else:
+                eta = _solve_exp_family_gc_mle(cell_mean, n_bg, self.bg_hist_w, self.bg_hist_Q, apply_js_shrinkage=True)
+            h_bins = eval_gc_bin_tilts(eta, self.bg_hist_Q)
             alpha_gc = _compute_cell_gc_coeffs(h_bins, self.gc_bin_mass)
 
-        if self.sat_log_n_grid is not None and self.sat_a_grid is not None and self.sat_a_grid.size > 0:
+        has_sat_batch = (
+            has_multi_batch
+            and self.sat_batch_ids is not None
+            and self.sat_batch_grid_splits is not None
+            and self.sat_batch_rank_splits is not None
+            and self.sat_batch_log_n_grid is not None
+            and self.sat_batch_a_grid is not None
+            and self.sat_batch_ids.size > 0
+        )
+        has_sat_single = self.sat_log_n_grid is not None and self.sat_a_grid is not None and self.sat_a_grid.size > 0
+        if has_sat_batch or has_sat_single:
             n_new_frag = np.asarray(Xf.sum(axis=1)).ravel().astype(np.float64)
-            alpha_sat = _eval_saturation_alpha(n_new_frag, self.sat_log_n_grid, self.sat_a_grid)
+            if has_sat_batch:
+                tot_sat_r = int(self.sat_batch_rank_splits[-1])
+                alpha_sat = np.zeros((n_new, tot_sat_r), dtype=np.float32)
+                w_u = 1.0 / float(self.batch_names.size)
+                flat_pos = 0
+                for b_idx in range(int(self.sat_batch_ids.size)):
+                    g = int(self.sat_batch_ids[b_idx])
+                    g0, g1 = int(self.sat_batch_grid_splits[b_idx]), int(self.sat_batch_grid_splits[b_idx + 1])
+                    r0, r1 = int(self.sat_batch_rank_splits[b_idx]), int(self.sat_batch_rank_splits[b_idx + 1])
+                    n_g_pts = g1 - g0
+                    r_g = r1 - r0
+                    ln_g = self.sat_batch_log_n_grid[g0:g1]
+                    a_g = self.sat_batch_a_grid[flat_pos : flat_pos + n_g_pts * r_g].reshape(n_g_pts, r_g)
+                    flat_pos += n_g_pts * r_g
+                    m_g = g_codes == g
+                    if np.any(m_g):
+                        alpha_sat[m_g, r0:r1] = _eval_saturation_alpha(n_new_frag[m_g], ln_g, a_g)
+                    if np.any(m_unseen):
+                        alpha_sat[m_unseen, r0:r1] = w_u * _eval_saturation_alpha(n_new_frag[m_unseen], ln_g, a_g)
+                if flat_pos != self.sat_batch_a_grid.size:
+                    raise ValueError(f"Corrupt multi-batch saturation table: consumed {flat_pos} != {self.sat_batch_a_grid.size}.")
+            else:
+                alpha_sat = _eval_saturation_alpha(n_new_frag, self.sat_log_n_grid, self.sat_a_grid)
             alpha_use = np.hstack([alpha_gc, alpha_sat])
         else:
             alpha_use = alpha_gc
@@ -1200,7 +1287,16 @@ class IntaglioEmbedding:
         p.parent.mkdir(parents=True, exist_ok=True)
         has_map = self.leaf_to_feat_indptr is not None
         has_batches = self.batch_names is not None and self.batch_names.size > 0
+        has_batch_hw = self.batch_bg_hist_w is not None and self.batch_bg_hist_w.size > 0
         has_sat = self.sat_log_n_grid is not None and self.sat_a_grid is not None and self.sat_a_grid.size > 0
+        has_sat_batch = (
+            self.sat_batch_ids is not None
+            and self.sat_batch_grid_splits is not None
+            and self.sat_batch_rank_splits is not None
+            and self.sat_batch_log_n_grid is not None
+            and self.sat_batch_a_grid is not None
+            and self.sat_batch_ids.size > 0
+        )
         np.savez_compressed(
             p,
             embedding=self.embedding,
@@ -1232,9 +1328,17 @@ class IntaglioEmbedding:
             knn_log_bf=self.knn_log_bf if self.knn_log_bf is not None else np.zeros((0, 0), dtype=np.float32),
             has_batches=np.array([1 if has_batches else 0], dtype=np.int8),
             batch_names=self.batch_names.astype(str) if has_batches else np.zeros(0, dtype=str),
+            has_batch_hw=np.array([1 if has_batch_hw else 0], dtype=np.int8),
+            batch_bg_hist_w=self.batch_bg_hist_w if has_batch_hw else np.zeros((0, 0), dtype=np.float64),
             has_sat=np.array([1 if has_sat else 0], dtype=np.int8),
             sat_log_n_grid=self.sat_log_n_grid if has_sat else np.zeros(0, dtype=np.float64),
             sat_a_grid=self.sat_a_grid if has_sat else np.zeros((0, 0), dtype=np.float64),
+            has_sat_batch=np.array([1 if has_sat_batch else 0], dtype=np.int8),
+            sat_batch_ids=self.sat_batch_ids if has_sat_batch else np.zeros(0, dtype=np.int32),
+            sat_batch_grid_splits=self.sat_batch_grid_splits if has_sat_batch else np.zeros(0, dtype=np.int32),
+            sat_batch_rank_splits=self.sat_batch_rank_splits if has_sat_batch else np.zeros(0, dtype=np.int32),
+            sat_batch_log_n_grid=self.sat_batch_log_n_grid if has_sat_batch else np.zeros(0, dtype=np.float64),
+            sat_batch_a_grid=self.sat_batch_a_grid if has_sat_batch else np.zeros(0, dtype=np.float64),
         )
         return p
 
@@ -1250,7 +1354,9 @@ class IntaglioEmbedding:
         has_map = bool(int(d["has_map"][0]))
         has_knn = bool(int(d["has_knn"][0]))
         has_batches = bool(int(d["has_batches"][0])) if "has_batches" in d else False
+        has_batch_hw = bool(int(d["has_batch_hw"][0])) if "has_batch_hw" in d else False
         has_sat = bool(int(d["has_sat"][0])) if "has_sat" in d else False
+        has_sat_batch = bool(int(d["has_sat_batch"][0])) if "has_sat_batch" in d else False
         return cls(
             embedding=d["embedding"],
             raw_projection=d["raw_projection"],
@@ -1278,8 +1384,14 @@ class IntaglioEmbedding:
             knn_indices=d["knn_indices"] if has_knn else None,
             knn_log_bf=d["knn_log_bf"] if has_knn else None,
             batch_names=d["batch_names"] if has_batches else None,
+            batch_bg_hist_w=d["batch_bg_hist_w"] if has_batch_hw else None,
             sat_log_n_grid=d["sat_log_n_grid"] if has_sat else None,
             sat_a_grid=d["sat_a_grid"] if has_sat else None,
+            sat_batch_ids=d["sat_batch_ids"] if has_sat_batch else None,
+            sat_batch_grid_splits=d["sat_batch_grid_splits"] if has_sat_batch else None,
+            sat_batch_rank_splits=d["sat_batch_rank_splits"] if has_sat_batch else None,
+            sat_batch_log_n_grid=d["sat_batch_log_n_grid"] if has_sat_batch else None,
+            sat_batch_a_grid=d["sat_batch_a_grid"] if has_sat_batch else None,
         )
 
 
@@ -1373,6 +1485,42 @@ def fit_embedding(
     bg_leaf_w = np.minimum(feat_counts, med_c) / np.maximum(feat_counts, 1.0)
     bg_mass = feat_counts * bg_leaf_w
     gc_bin_id, bg_hist_w, bg_hist_Q, st_params = _build_gc_partition(feat_gc.astype(np.float64), bg_mass, n_bins=GC_BINS)
+    n_gcb = int(bg_hist_Q.shape[0])
+
+    batch_names_arr = None
+    b_codes = None
+    batch_feat_counts = None
+    batch_bg_hist_w = None
+    if batch_labels is not None:
+        bl = np.asarray(batch_labels, dtype=str).ravel()
+        if bl.size != n_cells:
+            raise ValueError(f"batch_labels length {bl.size} != n_cells {n_cells}.")
+        uniq_b, b_codes_raw = np.unique(bl, return_inverse=True)
+        if uniq_b.size >= 2:
+            batch_names_arr = uniq_b
+            b_codes = b_codes_raw
+            n_b = int(uniq_b.size)
+            batch_feat_counts = np.zeros((n_b, n_feat), dtype=np.float64)
+            if isinstance(X_csr, CompactChromatinStore):
+                for r0, r1, Xc in X_csr.iter_row_chunks(32768, dtype=np.float32):
+                    bc_c = b_codes[r0:r1]
+                    B_ind = sp.csr_matrix(
+                        (np.ones(r1 - r0, dtype=np.float64), (bc_c, np.arange(r1 - r0, dtype=np.int32))),
+                        shape=(n_b, r1 - r0),
+                    )
+                    batch_feat_counts += np.asarray((B_ind @ Xc.astype(np.float64)).toarray(), dtype=np.float64)
+            else:
+                B_ind = sp.csr_matrix(
+                    (np.ones(n_cells, dtype=np.float64), (b_codes, np.arange(n_cells, dtype=np.int32))),
+                    shape=(n_b, n_cells),
+                )
+                batch_feat_counts = np.asarray((B_ind @ X_csr).toarray(), dtype=np.float64)
+            batch_bg_hist_w = np.zeros((n_b, n_gcb), dtype=np.float64)
+            w_f_bg = bg_leaf_w.astype(np.float64)
+            for g in range(n_b):
+                bm_g = np.bincount(gc_bin_id, weights=batch_feat_counts[g] * w_f_bg, minlength=n_gcb).astype(np.float64)
+                tot_bm_g = float(bm_g.sum())
+                batch_bg_hist_w[g] = (bm_g / tot_bm_g) if tot_bm_g > 0.0 else bg_hist_w
 
     if bg_hist_w.size <= 1 or float(bg_mass.sum()) <= 0.0:
         eta = np.zeros((n_cells, 3), dtype=np.float64)
@@ -1382,7 +1530,18 @@ def fit_embedding(
         n_bg = np.asarray(X_csr @ w_f).ravel().astype(np.float64)
         cell_Q = np.asarray(X_csr @ (w_f[:, None] * Q_gc), dtype=np.float64)
         cell_mean = cell_Q / np.maximum(n_bg[:, None], 1.0)
-        eta = _solve_exp_family_gc_mle(cell_mean, n_bg, bg_hist_w, bg_hist_Q, apply_js_shrinkage=True)
+        if batch_bg_hist_w is not None and b_codes is not None:
+            # Fit cell GC tilts strictly relative to each cell's own batch GC baseline so pi^{(g)}
+            # does not double-count batch-level GC skew!
+            eta = np.zeros((n_cells, 3), dtype=np.float64)
+            for g in range(batch_bg_hist_w.shape[0]):
+                m_g = b_codes == g
+                if np.any(m_g):
+                    eta[m_g] = _solve_exp_family_gc_mle(
+                        cell_mean[m_g], n_bg[m_g], batch_bg_hist_w[g], bg_hist_Q, apply_js_shrinkage=True
+                    )
+        else:
+            eta = _solve_exp_family_gc_mle(cell_mean, n_bg, bg_hist_w, bg_hist_Q, apply_js_shrinkage=True)
     h_bins = eval_gc_bin_tilts(eta, bg_hist_Q)
 
     # 4. Fisher-Rao Matrix-Bernstein feature weight & (batch x GC_bin) partition-of-unity null basis
@@ -1390,32 +1549,63 @@ def fit_embedding(
     pi_emp = feat_counts / S_tot
     wf = (w_open / np.sqrt(np.maximum(pi_emp + mb_floor / S_tot, 1e-15))).astype(np.float32)
 
-    batch_names_arr = None
-    if batch_labels is not None:
-        bl = np.asarray(batch_labels, dtype=str).ravel()
-        if bl.size != n_cells:
-            raise ValueError(f"batch_labels length {bl.size} != n_cells {n_cells}.")
-        uniq_b, b_codes = np.unique(bl, return_inverse=True)
-        if uniq_b.size >= 2:
-            batch_names_arr = uniq_b
-            B_gc, alpha_gc, gc_bin_mass = _build_batch_gc_basis(
-                X_csr, b_codes, int(uniq_b.size), gc_bin_id, bg_hist_Q.shape[0], h_bins, pi_emp
-            )
-        else:
-            B_gc, gc_bin_mass = _build_gc_bin_basis(gc_bin_id, pi_emp, n_bins=bg_hist_Q.shape[0])
-            alpha_gc = _compute_cell_gc_coeffs(h_bins, gc_bin_mass)
+    if batch_names_arr is not None and b_codes is not None:
+        B_gc, alpha_gc, gc_bin_mass = _build_batch_gc_basis(
+            X_csr, b_codes, int(batch_names_arr.size), gc_bin_id, n_gcb, h_bins, pi_emp,
+            batch_feat_counts=batch_feat_counts,
+        )
     else:
-        B_gc, gc_bin_mass = _build_gc_bin_basis(gc_bin_id, pi_emp, n_bins=bg_hist_Q.shape[0])
+        B_gc, gc_bin_mass = _build_gc_bin_basis(gc_bin_id, pi_emp, n_bins=n_gcb)
         alpha_gc = _compute_cell_gc_coeffs(h_bins, gc_bin_mass)
 
     # 4b. Append low-rank diploid-censored Poisson saturation null columns when heavy-tailed rates approach repeat_cap
     sat_log_n_grid = None
     sat_a_grid = None
-    sat_res = _fit_censored_poisson_null_basis(cell_nfrag, feat_counts, repeat_cap, rank=4)
-    if sat_res is not None:
-        B_sat, alpha_sat, sat_log_n_grid, sat_a_grid = sat_res
-        B_gc = np.hstack([B_gc, B_sat]).astype(np.float32)
-        alpha_gc = np.hstack([alpha_gc, alpha_sat]).astype(np.float32)
+    sat_batch_ids = None
+    sat_batch_grid_splits = None
+    sat_batch_rank_splits = None
+    sat_batch_log_n_grid = None
+    sat_batch_a_grid = None
+    if batch_names_arr is not None and b_codes is not None and batch_feat_counts is not None:
+        # Fit saturation residuals per batch relative to each batch's own linear marginal pi^{(g)}
+        b_sat_blocks = []
+        a_sat_blocks = []
+        sb_ids = []
+        sg_list = []
+        sa_flat_list = []
+        g_splits = [0]
+        r_splits = [0]
+        for g in range(int(batch_names_arr.size)):
+            m_g = b_codes == g
+            if not np.any(m_g):
+                continue
+            sat_g = _fit_censored_poisson_null_basis(cell_nfrag[m_g], batch_feat_counts[g], repeat_cap, rank=4)
+            if sat_g is None:
+                continue
+            B_sat_g, alpha_sat_g, ln_g, A_g = sat_g
+            alpha_full_g = np.zeros((n_cells, B_sat_g.shape[1]), dtype=np.float32)
+            alpha_full_g[m_g] = alpha_sat_g
+            b_sat_blocks.append(B_sat_g)
+            a_sat_blocks.append(alpha_full_g)
+            sb_ids.append(g)
+            sg_list.append(ln_g)
+            sa_flat_list.append(A_g.ravel())
+            g_splits.append(g_splits[-1] + int(ln_g.size))
+            r_splits.append(r_splits[-1] + int(B_sat_g.shape[1]))
+        if b_sat_blocks:
+            B_gc = np.hstack([B_gc, *b_sat_blocks]).astype(np.float32)
+            alpha_gc = np.hstack([alpha_gc, *a_sat_blocks]).astype(np.float32)
+            sat_batch_ids = np.array(sb_ids, dtype=np.int32)
+            sat_batch_grid_splits = np.array(g_splits, dtype=np.int32)
+            sat_batch_rank_splits = np.array(r_splits, dtype=np.int32)
+            sat_batch_log_n_grid = np.concatenate(sg_list).astype(np.float64)
+            sat_batch_a_grid = np.concatenate(sa_flat_list).astype(np.float64)
+    else:
+        sat_res = _fit_censored_poisson_null_basis(cell_nfrag, feat_counts, repeat_cap, rank=4)
+        if sat_res is not None:
+            B_sat, alpha_sat, sat_log_n_grid, sat_a_grid = sat_res
+            B_gc = np.hstack([B_gc, B_sat]).astype(np.float32)
+            alpha_gc = np.hstack([alpha_gc, alpha_sat]).astype(np.float32)
 
     # 5. Pass 1: Warm-start Rao-Blackwell hollow U-statistic with depth-saturated squared weights
     pos_n = cell_nfrag[cell_nfrag >= 2.0]
@@ -1462,8 +1652,14 @@ def fit_embedding(
             knn_indices=knn_idx,
             knn_log_bf=knn_bf,
             batch_names=batch_names_arr,
+            batch_bg_hist_w=batch_bg_hist_w,
             sat_log_n_grid=sat_log_n_grid,
             sat_a_grid=sat_a_grid,
+            sat_batch_ids=sat_batch_ids,
+            sat_batch_grid_splits=sat_batch_grid_splits,
+            sat_batch_rank_splits=sat_batch_rank_splits,
+            sat_batch_log_n_grid=sat_batch_log_n_grid,
+            sat_batch_a_grid=sat_batch_a_grid,
         )
 
     if K1 == 0:
