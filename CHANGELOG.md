@@ -2,6 +2,12 @@
 
 All notable changes to INTAGLIO (`intaglio-atac`).
 
+## v0.4.1 — 2026-12-18
+
+- Fixed per-batch GC tilt double-counting and pooled saturation residual under `batch_labels` (#2, @birnayt).
+- Stratified paired-donor DA Stage-1 scan, block-Schur IRLS GC tilt, and `log2fc` by donor while retaining per-donor `delta_d` offsets (#3, @birnayt).
+- Made diploid collision detection order-invariant on unsorted fragment files in both C++20 and pure-Python fallback (#4, @birnayt).
+
 ## v0.4.0 — 2026-12-17
 
 Exact nulls, sharper localization and Tn5 parity.
