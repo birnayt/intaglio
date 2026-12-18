@@ -1470,6 +1470,186 @@ def test_v040_censored_poisson_null_and_streaming_store_chunks():
         assert float(np.max(np.abs(e_ld.transform(X_m) - e_st.embedding))) < 1e-4
 
 
+def test_batch_harmonization_with_gc_skew_and_depth_saturation():
+    """Verify batch_labels does not double-count batch GC skew or mismatch per-batch saturation residuals."""
+    n_c, n_b = 800, 2400
+    chroms = np.repeat(["chr1", "chr2"], n_b // 2)
+    starts = np.tile(np.arange(n_b // 2, dtype=np.int64) * 512, 2)
+    widths = np.full(n_b, 512, dtype=np.int32)
+    batches = np.array(["B0"] * (n_c // 2) + ["B1"] * (n_c // 2))
+
+    # 1. Pure nulls with between-batch GC skew (symmetric, asymmetric, within-batch, nonlinear sigmoid, and high-GC TSS shift) -> K* == 0
+    for sd, (t0, t1, within_sd) in enumerate([(0.5, -0.5, 0.0), (1.2, -1.2, 0.0), (0.0, 1.2, 0.0), (0.8, -0.8, 0.5)]):
+        rng = np.random.default_rng(41000 + sd)
+        gc = np.clip(
+            0.48 + 0.16 * np.sin(np.linspace(0, 30 * np.pi, n_b)) + 0.05 * rng.standard_normal(n_b),
+            0.20, 0.82,
+        ).astype(np.float32)
+        base = np.exp(0.6 * rng.standard_normal(n_b))
+        base /= base.sum()
+        x_gc = 2.0 * gc.astype(np.float64) - 1.0
+        rows, cols, vals = [], [], []
+        for i in range(n_c):
+            t_i = (t0 if batches[i] == "B0" else t1) + (within_sd * (1.0 if (i % 2 == 0) else -1.0))
+            p = base * np.exp(t_i * x_gc)
+            p /= p.sum()
+            cnt = rng.poisson(1500.0 * p)
+            nz = np.flatnonzero(cnt > 0)
+            rows.append(np.full(nz.size, i, dtype=np.int32))
+            cols.append(nz.astype(np.int32))
+            vals.append(cnt[nz].astype(np.float32))
+        X = sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n_c, n_b))
+        ds = intaglio.from_tile_matrix(X, chroms, starts, widths, feature_gc=gc, sample_labels=batches, min_leaf_count=1)
+        emb = intaglio.fit_embedding(ds, use_2shift=False, batch_labels=batches, compute_knn=False, device="cpu", seed=sd)
+        assert emb.rank == 0, f"Spurious K*={emb.rank} on batch+GC null (t0={t0}, t1={t1}, within={within_sd})"
+
+    # 1b. Misspecified nonlinear (sigmoid) batch GC skew + high-GC TSS-enrichment batch shift nulls -> K* == 0
+    rng_nl = np.random.default_rng(41500)
+    gc_nl = np.clip(
+        0.48 + 0.16 * np.sin(np.linspace(0, 30 * np.pi, n_b)) + 0.05 * rng_nl.standard_normal(n_b),
+        0.20, 0.82,
+    ).astype(np.float32)
+    sig_nl = 1.0 / (1.0 + np.exp(-8.0 * (gc_nl.astype(np.float64) - 0.50))) - 0.5
+    base_nl = np.exp(0.6 * rng_nl.standard_normal(n_b))
+    for mode in ("sigmoid_gc", "tss_high_gc"):
+        rows, cols, vals = [], [], []
+        for i in range(n_c):
+            if mode == "sigmoid_gc":
+                p = base_nl * np.exp((2.0 if batches[i] == "B0" else -2.0) * sig_nl)
+            else:
+                p = base_nl.copy()
+                tss_idx = np.flatnonzero(gc_nl > 0.62)
+                p[tss_idx] *= (4.0 if batches[i] == "B0" else 1.2)
+            p /= p.sum()
+            cnt = rng_nl.poisson(1500.0 * p)
+            nz = np.flatnonzero(cnt > 0)
+            rows.append(np.full(nz.size, i, dtype=np.int32))
+            cols.append(nz.astype(np.int32))
+            vals.append(cnt[nz].astype(np.float32))
+        X_nl = sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n_c, n_b))
+        ds_nl = intaglio.from_tile_matrix(X_nl, chroms, starts, widths, feature_gc=gc_nl, sample_labels=batches, min_leaf_count=1)
+        emb_nl = intaglio.fit_embedding(ds_nl, use_2shift=False, batch_labels=batches, compute_knn=False, device="cpu", seed=0)
+        assert emb_nl.rank == 0, f"Spurious K*={emb_nl.rank} on {mode} batch null"
+
+    # 2. Pure null with 10x batch depth difference + heavy-tailed sigma=2.0 saturation -> K* == 0
+    for sd in range(3):
+        rng = np.random.default_rng(42000 + sd)
+        r_j = np.exp(rng.normal(0.0, 2.0, size=n_b))
+        r_p = r_j / r_j.sum()
+        depths_b = np.where(batches == "B0", 200.0, 2000.0)
+        rows, cols, vals = [], [], []
+        for i in range(n_c):
+            cnt = rng.poisson(depths_b[i] * r_p)
+            nz = np.flatnonzero(cnt > 0)
+            rows.append(np.full(nz.size, i, dtype=np.int32))
+            cols.append(nz.astype(np.int32))
+            vals.append(cnt[nz].astype(np.float32))
+        X_sat = sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n_c, n_b))
+        ds_sat = intaglio.from_tile_matrix(
+            X_sat, chroms, starts, widths, feature_gc=np.full(n_b, 0.5, dtype=np.float32), sample_labels=batches, min_leaf_count=1
+        )
+        emb_sat = intaglio.fit_embedding(ds_sat, use_2shift=False, batch_labels=batches, compute_knn=False, device="cpu", seed=sd)
+        assert emb_sat.rank == 0, f"Spurious K*={emb_sat.rank} on batch+10x-depth heavy-tail null (seed={sd})"
+        assert emb_sat.sat_batch_ids is not None and emb_sat.sat_batch_ids.size >= 1
+        assert emb_sat.sat_a_grid is None and emb_sat.sat_log_n_grid is None
+
+    # 3. Symmetric opposite: 4 biological cell types (constitutive + scattered enhancers) + batch peaks + 3x depth + batch GC skew
+    rng = np.random.default_rng(43000)
+    gc = np.clip(
+        0.48 + 0.16 * np.sin(np.linspace(0, 30 * np.pi, n_b)) + 0.05 * rng.standard_normal(n_b),
+        0.20, 0.82,
+    ).astype(np.float32)
+    x_gc = 2.0 * gc.astype(np.float64) - 1.0
+    ct = np.tile(np.arange(4), n_c // 4)
+    perm_bins = rng.permutation(n_b)
+    constit = perm_bins[:500]
+    ct_enhs = [perm_bins[500 + t * 100 : 500 + (t + 1) * 100] for t in range(4)]
+    b0_pks = perm_bins[900:1050]
+    b1_pks = perm_bins[1050:1200]
+    for theta in (0.0, 1.0):
+        rows, cols, vals = [], [], []
+        for i in range(n_c):
+            r = np.full(n_b, 0.05, dtype=np.float64)
+            r[constit] = 0.8
+            r[ct_enhs[ct[i]]] = 1.8
+            if batches[i] == "B0":
+                r[b0_pks] = 1.4
+                r *= np.exp(theta * x_gc)
+                dep = 900.0
+            else:
+                r[b1_pks] = 1.4
+                r *= np.exp(-theta * x_gc)
+                dep = 2700.0
+            p = r / r.sum()
+            cnt = rng.poisson(dep * p)
+            nz = np.flatnonzero(cnt > 0)
+            rows.append(np.full(nz.size, i, dtype=np.int32))
+            cols.append(nz.astype(np.int32))
+            vals.append(cnt[nz].astype(np.float32))
+        X_bio = sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n_c, n_b))
+        ds_bio = intaglio.from_tile_matrix(X_bio, chroms, starts, widths, feature_gc=gc, sample_labels=batches, min_leaf_count=1)
+        emb_bio = intaglio.fit_embedding(ds_bio, use_2shift=False, batch_labels=batches, compute_knn=True, device="cpu", seed=0)
+        assert emb_bio.rank >= 3
+        ct_pur = float((ct[emb_bio.knn_indices] == ct[:, None]).mean())
+        assert ct_pur >= 0.95, f"Cell-type purity dropped (theta={theta}): {ct_pur:.4f}"
+        b_num = (batches == "B1").astype(np.float64)
+        max_b_corr = max(abs(float(np.corrcoef(emb_bio.embedding[:, k], b_num)[0, 1])) for k in range(emb_bio.rank))
+        assert max_b_corr <= 0.20, f"Spurious additive batch axis leaked (theta={theta}): max_b_corr={max_b_corr:.4f}"
+        if theta == 0.0:
+            xbatch = float((batches[emb_bio.knn_indices] != batches[:, None]).mean())
+            assert xbatch >= 0.40, f"Cross-batch mixing failed (theta=0.0): {xbatch:.4f}"
+
+    # 3b. Over-correction stress: composition-imbalanced batches (B0=85% type 0 with high-GC enhancers, B1=15% type 0)
+    ct_imb = np.zeros(n_c, dtype=np.int32)
+    b0_idx = np.flatnonzero(batches == "B0")
+    b1_idx = np.flatnonzero(batches == "B1")
+    ct_imb[b0_idx[int(0.85 * b0_idx.size) :]] = 1
+    ct_imb[b1_idx[int(0.15 * b1_idx.size) :]] = 1
+    hi_gc_bins = np.argsort(gc)[-120:]
+    lo_gc_bins = np.argsort(gc)[:120]
+    rows, cols, vals = [], [], []
+    for i in range(n_c):
+        r = np.full(n_b, 0.08, dtype=np.float64)
+        r[constit] = 0.6
+        r[hi_gc_bins if ct_imb[i] == 0 else lo_gc_bins] = 1.6
+        p = r / r.sum()
+        cnt = rng.poisson(1200.0 * p)
+        nz = np.flatnonzero(cnt > 0)
+        rows.append(np.full(nz.size, i, dtype=np.int32))
+        cols.append(nz.astype(np.int32))
+        vals.append(cnt[nz].astype(np.float32))
+    X_imb = sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n_c, n_b))
+    ds_imb = intaglio.from_tile_matrix(X_imb, chroms, starts, widths, feature_gc=gc, sample_labels=batches, min_leaf_count=1)
+    emb_imb = intaglio.fit_embedding(ds_imb, use_2shift=False, batch_labels=batches, compute_knn=True, device="cpu", seed=0)
+    assert emb_imb.rank >= 1
+    assert float((ct_imb[emb_imb.knn_indices] == ct_imb[:, None]).mean()) >= 0.90
+
+    # Zero-drift transform(), single-cell/subset invariance, save()/load(), and CompactChromatinStore parity
+    Z_known = emb_bio.transform(ds_bio.X_leaf, batch_labels=batches)
+    assert float(np.max(np.abs(Z_known - emb_bio.embedding))) < 1e-4
+    # Single-cell transform must match full-batch transform (no query-composition leakage)
+    for row_i in (0, n_c // 2, n_c - 1):
+        z_one = emb_bio.transform(ds_bio.X_leaf[row_i : row_i + 1], batch_labels=[batches[row_i]])
+        assert float(np.max(np.abs(z_one[0] - Z_known[row_i]))) < 1e-5
+    with tempfile.TemporaryDirectory() as td:
+        p = emb_bio.save(Path(td) / "batch_gc_model")
+        emb_ld = intaglio.IntaglioEmbedding.load(p)
+        Z_ld = emb_ld.transform(ds_bio.X_leaf, batch_labels=batches)
+        assert float(np.max(np.abs(Z_ld - emb_bio.embedding))) < 1e-4
+        Z_unseen = emb_ld.transform(ds_bio.X_leaf[:80], batch_labels=None)
+        assert Z_unseen.shape == (80, emb_bio.rank) and np.all(np.isfinite(Z_unseen))
+        ds_st = intaglio.from_tile_matrix(
+            X_bio, chroms, starts, widths, feature_gc=gc, sample_labels=batches, min_leaf_count=1, store_dir=Path(td) / "st"
+        )
+        emb_st = intaglio.fit_embedding(ds_st, use_2shift=False, batch_labels=batches, compute_knn=False, device="cpu", seed=0)
+        assert emb_st.rank == emb_bio.rank
+        G_bio = emb_bio.embedding @ emb_bio.embedding.T
+        G_st = emb_st.embedding @ emb_st.embedding.T
+        assert float(np.linalg.norm(G_st - G_bio) / max(np.linalg.norm(G_bio), 1e-12)) < 1e-4
+        assert float(np.max(np.abs(emb_st.transform(ds_st.X_leaf, batch_labels=batches) - emb_st.embedding))) < 1e-4
+
+
+
 def test_gene_activity_excludes_disjoint_nested_regions():
     """compute_gene_activity must filter candidate interval slices by each region's own end > w_lo,
     excluding disjoint nested regions behind an earlier wider interval in both promoter and body modes."""
