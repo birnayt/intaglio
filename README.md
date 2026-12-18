@@ -2,7 +2,9 @@
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
-https://github.com/user-attachments/assets/a77735ed-8e04-4863-ae24-bb29bc1da9e8
+https://github.com/user-attachments/assets/49beee65-f606-451d-a81a-c7f1ca1f0741
+
+*Explainer film (4:30, 1080p60) — recorded on v0.4.0. Full 1080p60 master MP4 is attached to the [v0.4.0 release](https://github.com/openevidence/intaglio/releases/tag/v0.4.0).*
 
 **Zero-tuning, peak-free single-cell ATAC-seq and Multiome chromatin accessibility, Tn5-deconvolved transcription factor footprinting, and cis-regulatory linking.**
 
