@@ -213,6 +213,100 @@ def _fit_conditional_gc_p0(
     return p0_leaf, np.exp(half_lr), np.exp(-half_lr)
 
 
+def _fit_conditional_gc_p0_paired(
+    X_dA: sp.spmatrix,
+    X_dAB: sp.spmatrix,
+    n_dA: np.ndarray,
+    n_dB: np.ndarray,
+    bg_leaf_w: np.ndarray,
+    P_leaf: np.ndarray,
+    n_gcb: int,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Donor-stratified conditional Binomial logistic IRLS for within-donor GC log-odds and background offsets."""
+    n_leaves = P_leaf.shape[0]
+    n_donors = X_dA.shape[0]
+    delta_d_full = np.zeros(n_donors, dtype=np.float64)
+
+    D = P_leaf.shape[1]
+    X_dA_csr = X_dA.tocsr()
+    X_dAB_csr = X_dAB.tocsr()
+    X_dA_csr.sort_indices()
+    X_dAB_csr.sort_indices()
+
+    donor_data = []
+    act_d_ids = []
+    for d in range(n_donors):
+        r0, r1 = int(X_dAB_csr.indptr[d]), int(X_dAB_csr.indptr[d + 1])
+        # Skip donors with zero counts in either group (zero conditional likelihood information)
+        if r1 <= r0 or n_dA[d] <= 0.0 or n_dB[d] <= 0.0:
+            continue
+        cols = X_dAB_csr.indices[r0:r1]
+        m_v = X_dAB_csr.data[r0:r1].astype(np.float64) * bg_leaf_w[cols]
+        a0, a1 = int(X_dA_csr.indptr[d]), int(X_dA_csr.indptr[d + 1])
+        a_on = np.zeros(cols.size, dtype=np.float64)
+        if a1 > a0:
+            a_cols = X_dA_csr.indices[a0:a1]
+            pos = np.searchsorted(cols, a_cols)
+            a_on[pos] = X_dA_csr.data[a0:a1].astype(np.float64)
+        k_v = a_on * bg_leaf_w[cols]
+        p0_d = float(np.clip(n_dA[d] / max(n_dA[d] + n_dB[d], 1e-12), 1e-12, 1.0 - 1e-12))
+        logit0_d = float(np.log(p0_d / (1.0 - p0_d)))
+        if n_gcb <= 1:
+            tot_m = float(np.sum(m_v))
+            tot_k = float(np.sum(k_v))
+            if tot_m > 0.0 and 0.0 < tot_k < tot_m:
+                p_bg = float(np.clip(tot_k / tot_m, 1e-12, 1.0 - 1e-12))
+                delta_d_full[d] = float(np.clip(np.log(p_bg / (1.0 - p_bg)) - logit0_d, -12.0, 12.0))
+        else:
+            donor_data.append((cols, k_v, m_v, logit0_d))
+            act_d_ids.append(d)
+
+    if n_gcb <= 1 or not donor_data:
+        return np.ones(n_leaves, dtype=np.float64), np.ones(n_leaves, dtype=np.float64), delta_d_full
+
+    n_act = len(donor_data)
+    beta_gc = np.zeros(D, dtype=np.float64)
+    delta_d = np.zeros(n_act, dtype=np.float64)
+    eye_d = np.eye(D, dtype=np.float64)
+
+    # Exact block-Schur Newton IRLS over per-donor offsets delta_d + shared within-donor GC slope beta_gc
+    for _ in range(15):
+        g_b = np.zeros(D, dtype=np.float64)
+        H_bb = np.zeros((D, D), dtype=np.float64)
+        d_info = []
+        for idx_d, (cols, k_v, m_v, logit0_d) in enumerate(donor_data):
+            Pd = P_leaf[cols]
+            eta = np.clip(logit0_d + delta_d[idx_d] + Pd @ beta_gc, -15.0, 15.0)
+            p_hat = 1.0 / (1.0 + np.exp(-eta))
+            res = k_v - m_v * p_hat
+            w = m_v * p_hat * (1.0 - p_hat)
+            h_aa = float(np.sum(w)) + 1e-6
+            g_a = float(np.sum(res))
+            h_ab = Pd.T @ w
+            g_b += (Pd.T @ res) - (h_ab * (g_a / h_aa))
+            H_bb += (Pd.T * w) @ Pd - np.outer(h_ab, h_ab) / h_aa
+            d_info.append((g_a, h_aa, h_ab))
+        ridge = max(1e-6, 1e-8 * float(np.trace(H_bb)) / float(max(D, 1)))
+        step_b = np.linalg.solve(H_bb + ridge * eye_d, g_b)
+        step_norm = float(np.linalg.norm(step_b))
+        if step_norm > 3.0:
+            step_b = step_b * (3.0 / step_norm)
+        max_step = float(np.max(np.abs(step_b)))
+        beta_gc += step_b
+        for idx_d, (g_a, h_aa, h_ab) in enumerate(d_info):
+            step_a = float(np.clip((g_a - float(np.dot(h_ab, step_b))) / h_aa, -3.0, 3.0))
+            delta_d[idx_d] += step_a
+            if abs(step_a) > max_step:
+                max_step = abs(step_a)
+        if max_step < 1e-7:
+            break
+
+    for idx_d, d in enumerate(act_d_ids):
+        delta_d_full[d] = float(np.clip(delta_d[idx_d], -12.0, 12.0))
+    half_lr = np.clip(0.5 * (P_leaf @ beta_gc), -6.0, 6.0)
+    return np.exp(half_lr), np.exp(-half_lr), delta_d_full
+
+
 def differential_accessibility(
     dataset: ChromatinDataset,
     group_a: np.ndarray,
@@ -467,7 +561,30 @@ def differential_accessibility(
             bess_B_c = 1.0 / max(1.0 - float(np.sum(w_B_full * w_B_full)), 1e-6)
 
         cnt_AB_leaf = cnt_A_leaf + cnt_B_leaf
-        p0_leaf, hA_leaf, hB_leaf = _fit_conditional_gc_p0(cnt_A_leaf, cnt_B_leaf, tot_A, tot_B, bg_leaf_w, P_leaf, n_gcb)
+        if design == "paired_donor":
+            X_dAB_csr = (X_dA_cur + X_dB_cur).tocsr()
+            hA_leaf, hB_leaf, delta_d_paired = _fit_conditional_gc_p0_paired(
+                X_dA_cur, X_dAB_csr, n_dA_cur, n_dB_cur, bg_leaf_w, P_leaf, n_gcb
+            )
+            half_dd = np.clip(0.5 * delta_d_paired, -6.0, 6.0)
+            eA_eff_d = n_dA_cur * np.exp(half_dd)
+            eB_eff_d = n_dB_cur * np.exp(-half_dd)
+            # Exact donor-stratified Stage-1 null expectation: sum_d (X_dA + X_dB) * p0_{d,j}
+            ea_leaf = np.zeros(n_leaves, dtype=np.float64)
+            for d_i in range(n_donors_eff):
+                r0_d, r1_d = int(X_dAB_csr.indptr[d_i]), int(X_dAB_csr.indptr[d_i + 1])
+                if r1_d <= r0_d:
+                    continue
+                cols_d = X_dAB_csr.indices[r0_d:r1_d]
+                vals_d = X_dAB_csr.data[r0_d:r1_d].astype(np.float64)
+                eAd = float(eA_eff_d[d_i])
+                eBd = float(eB_eff_d[d_i])
+                num_d = eAd * hA_leaf[cols_d]
+                p0_dj = np.clip(num_d / np.maximum(num_d + eBd * hB_leaf[cols_d], 1e-12), 1e-12, 1.0 - 1e-12)
+                ea_leaf[cols_d] += vals_d * p0_dj
+            p0_leaf = np.where(cnt_AB_leaf > 0.0, np.clip(ea_leaf / np.maximum(cnt_AB_leaf, 1e-12), 1e-12, 1.0 - 1e-12), 0.5)
+        else:
+            p0_leaf, hA_leaf, hB_leaf = _fit_conditional_gc_p0(cnt_A_leaf, cnt_B_leaf, tot_A, tot_B, bg_leaf_w, P_leaf, n_gcb)
 
         records = []
         for cid, cname, lidx, st, en, pref_max_en, gb_rel, g_min, n_grid in chr_meta:
@@ -543,13 +660,18 @@ def differential_accessibility(
 
             for st_bp, en_bp, width_bp, l0, l1, k_A, k_B, m_AB, p0_I, gz in valid_ivs:
                 if design == "paired_donor":
-                    yA_d = np.asarray(X_cA[:, l0:l1].sum(axis=1)).ravel().astype(np.float64)
-                    yB_d = np.asarray(X_cB[:, l0:l1].sum(axis=1)).ravel().astype(np.float64)
-                    eA_d, eB_d = n_dA_cur, n_dB_cur
+                    X_iv_A = X_cA[:, l0:l1]
+                    X_iv_B = X_cB[:, l0:l1]
+                    yA_d = np.asarray(X_iv_A.sum(axis=1)).ravel().astype(np.float64)
+                    yB_d = np.asarray(X_iv_B.sum(axis=1)).ravel().astype(np.float64)
+                    eA_d, eB_d = eA_eff_d, eB_eff_d
                     m_d = yA_d + yB_d
-                    hA_I = float(np.mean(hA_leaf[lidx[l0:l1]]))
-                    hB_I = float(np.mean(hB_leaf[lidx[l0:l1]]))
-                    p0_d = np.clip((eA_d * hA_I) / np.maximum(eA_d * hA_I + eB_d * hB_I, 1e-12), 1e-12, 1.0 - 1e-12)
+                    X_iv_AB = X_iv_A + X_iv_B
+                    hA_sub = hA_leaf[lidx[l0:l1]]
+                    hB_sub = hB_leaf[lidx[l0:l1]]
+                    hA_d = np.where(m_d > 0.0, np.asarray(X_iv_AB @ hA_sub).ravel() / np.maximum(m_d, 1e-12), 1.0)
+                    hB_d = np.where(m_d > 0.0, np.asarray(X_iv_AB @ hB_sub).ravel() / np.maximum(m_d, 1e-12), 1.0)
+                    p0_d = np.clip((eA_d * hA_d) / np.maximum(eA_d * hA_d + eB_d * hB_d, 1e-12), 1e-12, 1.0 - 1e-12)
                     logit0 = np.log(p0_d / (1.0 - p0_d))
                     delta = 0.0
                     k_A_d_sum = float(np.sum(yA_d))
@@ -582,9 +704,24 @@ def differential_accessibility(
                 t_final = (z_sand - pen) if z_sand >= 0.0 else (z_sand + pen)
                 if (z_sand >= 0.0 and t_final <= 0.0) or (z_sand < 0.0 and t_final >= 0.0):
                     continue
-                rate_a = (k_A + 0.5) / max(m_AB * p0_I + 0.5, 1e-12)
-                rate_b = (k_B + 0.5) / max(m_AB * (1.0 - p0_I) + 0.5, 1e-12)
-                l2fc = float(np.log2(max(rate_a, 1e-12) / max(rate_b, 1e-12)))
+                if design == "paired_donor":
+                    # Common within-donor conditional log2 rate ratio with 0.5-count null-centered shrinkage
+                    logit_s = float(np.log(p0_strat / (1.0 - p0_strat)))
+                    delta_fc = float(delta)
+                    for _ in range(10):
+                        p1_fc = 1.0 / (1.0 + np.exp(-np.clip(logit0 + delta_fc, -15.0, 15.0)))
+                        p_pr = 1.0 / (1.0 + np.exp(-np.clip(logit_s + delta_fc, -15.0, 15.0)))
+                        g_fc = (k_A_d_sum + 0.5 * p0_strat) - float(np.sum(m_d * p1_fc)) - 0.5 * p_pr
+                        h_fc = float(np.sum(m_d * p1_fc * (1.0 - p1_fc))) + 0.5 * p_pr * (1.0 - p_pr) + 1e-9
+                        st_fc = float(np.clip(g_fc / h_fc, -3.0, 3.0))
+                        delta_fc += st_fc
+                        if abs(st_fc) < 1e-6:
+                            break
+                    l2fc = float(delta_fc / np.log(2.0))
+                else:
+                    rate_a = (k_A + 0.5) / max(m_AB * p0_I + 0.5, 1e-12)
+                    rate_b = (k_B + 0.5) / max(m_AB * (1.0 - p0_I) + 0.5, 1e-12)
+                    l2fc = float(np.log2(max(rate_a, 1e-12) / max(rate_b, 1e-12)))
                 records.append((cname, st_bp, en_bp, width_bp, l2fc, k_A, k_B, t_final, z_sand))
 
         return records
