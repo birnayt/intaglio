@@ -1650,6 +1650,136 @@ def test_batch_harmonization_with_gc_skew_and_depth_saturation():
 
 
 
+def test_paired_donor_da_simpson_stratification_and_l2fc_sign():
+    """Verify paired_donor DA stratifies Stage-1 scan, GC tilt, background offsets, and within-donor log2fc."""
+    N, P = 804, 4000
+    chroms = np.repeat(["chr1", "chr2"], P // 2)
+    starts = np.tile(np.arange(P // 2, dtype=np.int64) * 256, 2)
+    widths = np.full(P, 256, dtype=np.int32)
+    gc_var = np.clip(0.48 + 0.16 * np.sin(np.linspace(0, 30 * np.pi, P)), 0.2, 0.8).astype(np.float32)
+    n_d = 6
+    donors = np.repeat(np.arange(n_d), N // n_d)
+    ga = np.zeros(N, dtype=bool)
+    for d in range(n_d):
+        idx_d = np.flatnonzero(donors == d)
+        frac = 0.85 if d < 3 else 0.15
+        ga[idx_d[: int(round(len(idx_d) * frac))]] = True
+
+    planted = [150 + 360 * k for k in range(5)]
+
+    # 1. Simpson's paradox UP in A (+4x within every donor, 20x higher baseline in 85%-B donors -> pooled ratio negative)
+    # 2. Symmetric opposite DOWN in A (4x higher in B within every donor, 20x higher baseline in 85%-A donors -> pooled ratio positive)
+    for direction in (+1, -1):
+        rng = np.random.default_rng(53000 if direction == 1 else 53100)
+        rows = []
+        for i in range(N):
+            d = donors[i]
+            r = np.ones(P, dtype=np.float64)
+            if (direction == 1 and d >= 3) or (direction == -1 and d < 3):
+                for b in planted:
+                    r[b : b + 2] *= 20.0
+            if (direction == 1 and ga[i]) or (direction == -1 and not ga[i]):
+                for b in planted:
+                    r[b : b + 2] *= 4.0
+            r /= r.sum()
+            rows.append(rng.poisson(2400.0 * r))
+        X = sp.csr_matrix(np.vstack(rows).astype(np.float32))
+        ds = intaglio.from_tile_matrix(X, chroms, starts, widths, feature_gc=gc_var, min_leaf_count=1)
+        da = intaglio.differential_accessibility(ds, group_a=ga, donor_labels=donors, alpha=0.05, seed=0)
+        sig = da[da["significant"]]
+        assert len(sig) >= 5, f"Direction {direction}: expected >=5 significant hits, got {len(sig)}"
+        mismatches = int(((sig["z_sandwich"] > 0) & (sig["log2fc"] < 0)).sum() + ((sig["z_sandwich"] < 0) & (sig["log2fc"] > 0)).sum())
+        assert mismatches == 0, f"Direction {direction}: {mismatches} sign mismatches between z_sandwich and log2fc"
+        found = 0
+        for b in planted:
+            pos = b * 256 + 128
+            m = sig[(sig["chrom"] == "chr1") & (sig["start"] <= pos) & (sig["end"] >= pos)]
+            if len(m) > 0:
+                l2fc = float(m.iloc[0]["log2fc"])
+                # Retaining per-donor Huber background offsets delta_d recovers the true planted +-2.0 log2(4) fold
+                if direction == 1:
+                    assert 1.7 < l2fc < 2.3, f"Expected true within-donor ~+2.0 log2fc, got {l2fc:.3f}"
+                else:
+                    assert -2.3 < l2fc < -1.7, f"Expected true within-donor ~-2.0 log2fc, got {l2fc:.3f}"
+                found += 1
+        assert found == 5, f"Direction {direction}: recovered only {found}/5 planted loci under Simpson's paradox"
+
+    # 3. Donor-baseline x imbalanced-A Simpson null (25x donor-specific peaks, ZERO within-donor A vs B effect)
+    P_null = 2000
+    chroms_n = np.repeat(["chr1", "chr2"], P_null // 2)
+    starts_n = np.tile(np.arange(P_null // 2, dtype=np.int64) * 256, 2)
+    widths_n = np.full(P_null, 256, dtype=np.int32)
+    gc_n = np.clip(0.48 + 0.16 * np.sin(np.linspace(0, 30 * np.pi, P_null)), 0.2, 0.8).astype(np.float32)
+    n_base_fp = 0
+    for sd in range(6):
+        rng = np.random.default_rng(54000 + sd)
+        rates_d = [np.ones(P_null, dtype=np.float64) for _ in range(n_d)]
+        for d in range(n_d):
+            rates_d[d][d * 50 : d * 50 + 50] *= 25.0
+            rates_d[d] /= rates_d[d].sum()
+        X_b = sp.csr_matrix(np.vstack([rng.poisson(1200.0 * rates_d[donors[i]]) for i in range(N)]).astype(np.float32))
+        ds_b = intaglio.from_tile_matrix(X_b, chroms_n, starts_n, widths_n, feature_gc=gc_n, min_leaf_count=1)
+        da_b = intaglio.differential_accessibility(ds_b, group_a=ga, donor_labels=donors, alpha=0.05, seed=sd)
+        if len(da_b) > 0 and da_b["significant"].any():
+            n_base_fp += 1
+    assert n_base_fp == 0, f"Donor-baseline Simpson null false positives: {n_base_fp}/6"
+
+    # 4. Donor-confounded nonlinear (sigmoid) GC skew null under imbalanced donor A/B fractions (ZERO within-donor effect)
+    sig_gc = 1.0 / (1.0 + np.exp(-8.0 * (gc_n.astype(np.float64) - 0.48))) - 0.5
+    n_gc_fp = 0
+    for sd in range(6):
+        rng = np.random.default_rng(55000 + sd)
+        rows = []
+        for i in range(N):
+            d = donors[i]
+            tilt = np.exp((1.6 if d < 3 else -1.6) * sig_gc)
+            p = tilt / tilt.sum()
+            rows.append(rng.poisson(1500.0 * p))
+        X_n = sp.csr_matrix(np.vstack(rows).astype(np.float32))
+        ds_n = intaglio.from_tile_matrix(X_n, chroms_n, starts_n, widths_n, feature_gc=gc_n, min_leaf_count=1)
+        da_n = intaglio.differential_accessibility(ds_n, group_a=ga, donor_labels=donors, alpha=0.05, seed=sd)
+        if len(da_n) > 0 and da_n["significant"].any():
+            n_gc_fp += 1
+    assert n_gc_fp <= 1, f"Donor-confounded nonlinear GC Simpson null FWER inflated: {n_gc_fp}/6"
+
+    # 5. Balanced paired-donor composition-shift check: 10 gained 25x peaks on chr1, unchanged chr2 must have 0 calls
+    N_c, P_c = 600, 3000
+    chroms_c = np.repeat(["chr1", "chr2"], P_c // 2)
+    starts_c = np.tile(np.arange(P_c // 2, dtype=np.int64) * 256, 2)
+    widths_c = np.full(P_c, 256, dtype=np.int32)
+    gc_c = np.clip(0.48 + 0.16 * np.sin(np.linspace(0, 30 * np.pi, P_c)), 0.2, 0.8).astype(np.float32)
+    donors_c = np.repeat(np.arange(n_d), N_c // n_d)
+    ga_bal = np.zeros(N_c, dtype=bool)
+    for d in range(n_d):
+        idx_d = np.flatnonzero(donors_c == d)
+        ga_bal[idx_d[: len(idx_d) // 2]] = True
+    planted_c = [100 + 130 * k for k in range(10)]
+    for gc_mode, gc_arr in (("var_gc", gc_c), ("const_gc", np.full(P_c, 0.5, dtype=np.float32))):
+        rng_c = np.random.default_rng(56000 if gc_mode == "var_gc" else 56100)
+        rows = []
+        for i in range(N_c):
+            r = np.ones(P_c, dtype=np.float64)
+            if ga_bal[i]:
+                for b in planted_c:
+                    r[b] *= 25.0
+            r /= r.sum()
+            rows.append(rng_c.poisson(1200.0 * r))
+        X_c = sp.csr_matrix(np.vstack(rows).astype(np.float32))
+        ds_c = intaglio.from_tile_matrix(X_c, chroms_c, starts_c, widths_c, feature_gc=gc_arr, min_leaf_count=1)
+        da_c = intaglio.differential_accessibility(ds_c, group_a=ga_bal, donor_labels=donors_c, alpha=0.05, seed=0)
+        sig_c = da_c[da_c["significant"]]
+        chr2_calls = sig_c[sig_c["chrom"] == "chr2"]
+        assert len(chr2_calls) == 0, f"Composition shift ({gc_mode}) called {len(chr2_calls)} false background hits on unchanged chr2"
+        assert int((sig_c["log2fc"] < 0).sum()) == 0, f"Composition shift ({gc_mode}) emitted negative off-target calls"
+        found_c = sum(
+            1
+            for b in planted_c
+            if len(sig_c[(sig_c["chrom"] == "chr1") & (sig_c["start"] <= b * 256 + 128) & (sig_c["end"] >= b * 256 + 128) & (sig_c["log2fc"] > 3.5)]) > 0
+        )
+        assert found_c == 10, f"Composition shift ({gc_mode}) recovered only {found_c}/10 gained chr1 peaks"
+
+
+
 def test_gene_activity_excludes_disjoint_nested_regions():
     """compute_gene_activity must filter candidate interval slices by each region's own end > w_lo,
     excluding disjoint nested regions behind an earlier wider interval in both promoter and body modes."""
