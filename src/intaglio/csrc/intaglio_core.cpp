@@ -183,6 +183,29 @@ int64_t intaglio_stream_fragments_to_bins(
     std::vector<int32_t> last_chr(n_cells, -1);
     std::vector<int32_t> end1(n_cells, -1);
     std::vector<int32_t> end2(n_cells, -1);
+    std::vector<int32_t> prev_start(n_chroms, -1);
+    std::vector<uint8_t> chrom_closed(n_chroms, 0);
+    std::vector<size_t> shard_counts(n_direct, 0);
+    size_t pooled_count = 0;
+    int32_t prev_cid = -1;
+    bool need_sort_collisions = false;
+    auto track_order = [&](int32_t cid_v, int32_t s_v) {
+        if (cid_v < n_direct) {
+            shard_counts[cid_v] += 1;
+        } else {
+            pooled_count += 1;
+        }
+        if (cid_v != prev_cid) {
+            if (prev_cid >= 0) chrom_closed[prev_cid] = 1;
+            if (chrom_closed[cid_v]) need_sort_collisions = true;
+            prev_cid = cid_v;
+        }
+        if (s_v < prev_start[cid_v]) {
+            need_sort_collisions = true;
+        } else {
+            prev_start[cid_v] = s_v;
+        }
+    };
 
     gzFile gz = gzopen(frag_path, "rb");
     if (!gz) {
@@ -260,6 +283,7 @@ int64_t intaglio_stream_fragments_to_bins(
                                         int32_t hbin = static_cast<int32_t>(std::min<int64_t>(flen, 1023));
                                         len_hist_1024[hbin] += 1;
                                         cell_nfrag[cell] += 1;
+                                        track_order(cid, static_cast<int32_t>(s));
                                         if (last_chr[cell] == cid) {
                                             if (s < end1[cell] && s < end2[cell]) {
                                                 cell_collisions[cell] += 1;
@@ -353,6 +377,7 @@ int64_t intaglio_stream_fragments_to_bins(
             int64_t flen = e - s;
             len_hist_1024[std::min<int64_t>(flen, 1023)] += 1;
             cell_nfrag[cell] += 1;
+            track_order(cid, static_cast<int32_t>(s));
             if (last_chr[cell] == cid) {
                 if (s < end1[cell] && s < end2[cell]) {
                     cell_collisions[cell] += 1;
@@ -419,6 +444,7 @@ int64_t intaglio_stream_fragments_to_bins(
                                     int64_t flen = e - s;
                                     len_hist_1024[(flen < 1023) ? flen : 1023] += 1;
                                     cell_nfrag[cell] += 1;
+                                    track_order(cid, static_cast<int32_t>(s));
                                     if (last_chr[cell] != cid) {
                                         last_chr[cell] = cid;
                                         end1[cell] = static_cast<int32_t>(e);
@@ -469,6 +495,170 @@ int64_t intaglio_stream_fragments_to_bins(
             }
             std::fclose(pooled_file);
         }
+        // If input fragments arrived out of (chrom, start) order or with interleaved chromosomes,
+        // recompute exact diploid >2-overlap collisions from the written shards sorted by (cell, start, end).
+        // Uses tracked 64-bit record counts (no 32-bit ftell overflow) and cell-striped bounded-memory passes on huge shards.
+        if (need_sort_collisions && write_ok) {
+            std::memset(cell_collisions, 0, sizeof(int64_t) * static_cast<size_t>(n_cells));
+            constexpr size_t MAX_IN_MEM_RECS = 8000000;
+            constexpr size_t STREAM_CHUNK_RECS = 1048576;
+            struct FragRec3 { int32_t s, e, cell; };
+            auto scan_direct = [&](std::vector<FragRec3>& recs) {
+                std::sort(recs.begin(), recs.end(), [](const FragRec3& a, const FragRec3& b) {
+                    if (a.cell != b.cell) return a.cell < b.cell;
+                    if (a.s != b.s) return a.s < b.s;
+                    return a.e < b.e;
+                });
+                int32_t cur_cell = -1, ce1 = -1, ce2 = -1;
+                for (const auto& r : recs) {
+                    if (r.cell != cur_cell) {
+                        cur_cell = r.cell;
+                        ce1 = r.e;
+                        ce2 = -1;
+                    } else {
+                        if (r.s < ce1 && r.s < ce2) {
+                            cell_collisions[cur_cell] += 1;
+                        }
+                        if (r.e >= ce1) {
+                            ce2 = ce1;
+                            ce1 = r.e;
+                        } else if (r.e > ce2) {
+                            ce2 = r.e;
+                        }
+                    }
+                }
+            };
+            for (int32_t c = 0; c < n_direct && write_ok; ++c) {
+                size_t n_rec = shard_counts[c];
+                if (n_rec == 0) continue;
+                std::string fpath = std::string(out_bin_dir) + "/chr_" + std::to_string(c) + ".bin";
+                FILE* rf = std::fopen(fpath.c_str(), "rb");
+                if (!rf) {
+                    write_ok = false;
+                    break;
+                }
+                if (n_rec <= MAX_IN_MEM_RECS) {
+                    std::vector<FragRec3> recs(n_rec);
+                    size_t nr = std::fread(recs.data(), sizeof(FragRec3), n_rec, rf);
+                    if (nr != n_rec) {
+                        write_ok = false;
+                    } else {
+                        scan_direct(recs);
+                    }
+                } else {
+                    size_t n_passes = (n_rec + MAX_IN_MEM_RECS - 1) / MAX_IN_MEM_RECS;
+                    int32_t c_step = static_cast<int32_t>(
+                        std::max<size_t>(1, (static_cast<size_t>(n_cells) + n_passes - 1) / n_passes)
+                    );
+                    std::vector<FragRec3> chunk_buf(STREAM_CHUNK_RECS);
+                    std::vector<FragRec3> stripe;
+                    stripe.reserve(MAX_IN_MEM_RECS);
+                    for (int32_t c0 = 0; c0 < n_cells && write_ok; c0 += c_step) {
+                        int32_t c1 = std::min<int32_t>(n_cells, c0 + c_step);
+                        std::rewind(rf);
+                        stripe.clear();
+                        size_t rem = n_rec;
+                        while (rem > 0) {
+                            size_t want = std::min<size_t>(rem, STREAM_CHUNK_RECS);
+                            size_t nr = std::fread(chunk_buf.data(), sizeof(FragRec3), want, rf);
+                            if (nr != want) {
+                                write_ok = false;
+                                break;
+                            }
+                            rem -= nr;
+                            for (size_t i = 0; i < nr; ++i) {
+                                if (chunk_buf[i].cell >= c0 && chunk_buf[i].cell < c1) {
+                                    stripe.push_back(chunk_buf[i]);
+                                }
+                            }
+                        }
+                        if (write_ok && !stripe.empty()) {
+                            scan_direct(stripe);
+                        }
+                    }
+                }
+                std::fclose(rf);
+            }
+            if (has_pooled && pooled_count > 0 && write_ok) {
+                struct FragRec4 { int32_t s, e, cell, cid; };
+                auto scan_pooled = [&](std::vector<FragRec4>& recs) {
+                    std::sort(recs.begin(), recs.end(), [](const FragRec4& a, const FragRec4& b) {
+                        if (a.cid != b.cid) return a.cid < b.cid;
+                        if (a.cell != b.cell) return a.cell < b.cell;
+                        if (a.s != b.s) return a.s < b.s;
+                        return a.e < b.e;
+                    });
+                    int32_t cur_cid = -1, cur_cell = -1, ce1 = -1, ce2 = -1;
+                    for (const auto& r : recs) {
+                        if (r.cid != cur_cid || r.cell != cur_cell) {
+                            cur_cid = r.cid;
+                            cur_cell = r.cell;
+                            ce1 = r.e;
+                            ce2 = -1;
+                        } else {
+                            if (r.s < ce1 && r.s < ce2) {
+                                cell_collisions[cur_cell] += 1;
+                            }
+                            if (r.e >= ce1) {
+                                ce2 = ce1;
+                                ce1 = r.e;
+                            } else if (r.e > ce2) {
+                                ce2 = r.e;
+                            }
+                        }
+                    }
+                };
+                std::string ppath = std::string(out_bin_dir) + "/chr_pooled.bin";
+                FILE* rf = std::fopen(ppath.c_str(), "rb");
+                if (!rf) {
+                    write_ok = false;
+                } else {
+                    if (pooled_count <= MAX_IN_MEM_RECS) {
+                        std::vector<FragRec4> recs(pooled_count);
+                        size_t nr = std::fread(recs.data(), sizeof(FragRec4), pooled_count, rf);
+                        if (nr != pooled_count) {
+                            write_ok = false;
+                        } else {
+                            scan_pooled(recs);
+                        }
+                    } else {
+                        size_t n_passes = (pooled_count + MAX_IN_MEM_RECS - 1) / MAX_IN_MEM_RECS;
+                        int32_t c_step = static_cast<int32_t>(
+                            std::max<size_t>(1, (static_cast<size_t>(n_cells) + n_passes - 1) / n_passes)
+                        );
+                        std::vector<FragRec4> chunk_buf(STREAM_CHUNK_RECS);
+                        std::vector<FragRec4> stripe;
+                        stripe.reserve(MAX_IN_MEM_RECS);
+                        for (int32_t c0 = 0; c0 < n_cells && write_ok; c0 += c_step) {
+                            int32_t c1 = std::min<int32_t>(n_cells, c0 + c_step);
+                            std::rewind(rf);
+                            stripe.clear();
+                            size_t rem = pooled_count;
+                            while (rem > 0) {
+                                size_t want = std::min<size_t>(rem, STREAM_CHUNK_RECS);
+                                size_t nr = std::fread(chunk_buf.data(), sizeof(FragRec4), want, rf);
+                                if (nr != want) {
+                                    write_ok = false;
+                                    break;
+                                }
+                                rem -= nr;
+                                for (size_t i = 0; i < nr; ++i) {
+                                    if (chunk_buf[i].cell >= c0 && chunk_buf[i].cell < c1) {
+                                        stripe.push_back(chunk_buf[i]);
+                                    }
+                                }
+                            }
+                            if (write_ok && !stripe.empty()) {
+                                scan_pooled(stripe);
+                            }
+                        }
+                    }
+                    std::fclose(rf);
+                }
+            }
+        }
+    } else if (need_sort_collisions) {
+        return -5;
     }
     return write_ok ? total_kept : -4;
 }

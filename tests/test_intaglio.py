@@ -1649,7 +1649,6 @@ def test_batch_harmonization_with_gc_skew_and_depth_saturation():
         assert float(np.max(np.abs(emb_st.transform(ds_st.X_leaf, batch_labels=batches) - emb_st.embedding))) < 1e-4
 
 
-
 def test_paired_donor_da_simpson_stratification_and_l2fc_sign():
     """Verify paired_donor DA stratifies Stage-1 scan, GC tilt, background offsets, and within-donor log2fc."""
     N, P = 804, 4000
@@ -1778,6 +1777,113 @@ def test_paired_donor_da_simpson_stratification_and_l2fc_sign():
         )
         assert found_c == 10, f"Composition shift ({gc_mode}) recovered only {found_c}/10 gained chr1 peaks"
 
+
+def test_unsorted_and_interleaved_fragment_collision_invariance():
+    """Verify cell_collisions and doublet_collision_z match an exact oracle regardless of fragment order or chrom interleaving."""
+    import gzip
+    from intaglio._native import get_native_lib
+    from intaglio.embedding import _compute_diploid_collision_score
+
+    def _brute_force_collisions(frag_list, bc_to_idx):
+        """Exact O(n^2) sweep-free reference: count fragments overlapping >=2 earlier fragments (by start) in same (chrom, cell)."""
+        by_cc = {}
+        for cn, s, e, bc in frag_list:
+            by_cc.setdefault((cn, bc_to_idx[bc]), []).append((s, e))
+        expected = np.zeros(len(bc_to_idx), dtype=np.int64)
+        for (_, cid_cell), ivs in by_cc.items():
+            ivs.sort(key=lambda x: (x[0], x[1]))
+            for idx_k, (sk, _) in enumerate(ivs):
+                ov = sum(1 for j in range(idx_k) if ivs[j][1] > sk)
+                if ov >= 2:
+                    expected[cid_cell] += 1
+        return expected
+
+    rng = np.random.default_rng(7711)
+    # Use 260 contigs (>256) so both direct shards (chr_0..254) and chr_pooled.bin (contigs 255..259) are exercised
+    chrom_sizes = {f"chr{c}": 200_000 for c in range(1, 261)}
+    active_chroms = ("chr1", "chr2", "chr258", "chr260")
+    n_cells = 40
+    barcodes = [f"C{i:03d}" for i in range(n_cells)]
+    bc_to_idx = {b: i for i, b in enumerate(barcodes)}
+    frags = []
+    for cname in active_chroms:
+        for i in range(n_cells):
+            starts = rng.integers(500, 195_000, size=60)
+            lens = rng.integers(60, 180, size=60)
+            for s, ln in zip(starts, lens):
+                frags.append((cname, int(s), int(s + ln), barcodes[i]))
+            if i < 4:
+                for k in range(10):
+                    base = 10_000 + k * 5000
+                    frags.append((cname, base, base + 140, barcodes[i]))
+                    frags.append((cname, base + 10, base + 150, barcodes[i]))
+                    frags.append((cname, base + 20, base + 160, barcodes[i]))
+
+    oracle_coll = _brute_force_collisions(frags, bc_to_idx)
+    assert int(oracle_coll[:4].sum()) >= 160
+
+    frags_sorted = sorted(frags, key=lambda x: (x[0], x[1], x[2]))
+    frags_shuffled = list(frags)
+    rng.shuffle(frags_shuffled)
+    # Chrom-interleaved while strictly sorted within each chromosome
+    by_chr = {c: sorted([f for f in frags if f[0] == c], key=lambda x: (x[1], x[2])) for c in active_chroms}
+    frags_interleaved = []
+    max_len = max(len(v) for v in by_chr.values())
+    for k in range(max_len):
+        for c in active_chroms:
+            if k < len(by_chr[c]):
+                frags_interleaved.append(by_chr[c][k])
+    # Barcode-sorted (cell-major, unsorted globally)
+    frags_bc_sorted = sorted(frags, key=lambda x: (x[3], x[0], x[1], x[2]))
+
+    with tempfile.TemporaryDirectory() as td:
+        paths = {}
+        for label, flist in (
+            ("sorted", frags_sorted),
+            ("shuffled", frags_shuffled),
+            ("interleaved", frags_interleaved),
+            ("bc_sorted", frags_bc_sorted),
+        ):
+            pth = Path(td) / f"{label}.tsv.gz"
+            with gzip.open(pth, "wt") as gz:
+                for cn, s, e, bc in flist:
+                    gz.write(f"{cn}\t{s}\t{e}\t{bc}\t1\n")
+            paths[label] = pth
+
+        # Pure-Python fallback assertions run unconditionally on all hosts (with or without a C++20 compiler)
+        ds_py_ref = intaglio.fragments._ingest_fragments_python_fallback(
+            paths["sorted"], barcodes, chrom_sizes, fasta_path=None, shard_dir=None, leaf_bp=256, min_leaf_count=1
+        )
+        assert np.array_equal(ds_py_ref.cell_collisions, oracle_coll), (
+            f"Sorted Python collisions disagree with brute-force oracle: {ds_py_ref.cell_collisions.sum()} vs {oracle_coll.sum()}"
+        )
+        z_py_ref = _compute_diploid_collision_score(ds_py_ref.cell_nfrag, ds_py_ref.cell_collisions)
+        for label in ("shuffled", "interleaved", "bc_sorted"):
+            ds_py = intaglio.fragments._ingest_fragments_python_fallback(
+                paths[label], barcodes, chrom_sizes, fasta_path=None, shard_dir=None, leaf_bp=256, min_leaf_count=1
+            )
+            assert np.array_equal(ds_py.cell_collisions, oracle_coll), (
+                f"Python collision mismatch on {label}: got {ds_py.cell_collisions.sum()}, expected {oracle_coll.sum()}"
+            )
+            z_py = _compute_diploid_collision_score(ds_py.cell_nfrag, ds_py.cell_collisions)
+            assert float(np.max(np.abs(z_py - z_py_ref))) == 0.0, f"Python doublet_collision_z shifted on {label}"
+            assert np.array_equal(ds_py_ref.X_leaf.toarray(), ds_py.X_leaf.toarray())
+
+        # Native C++20 assertions run whenever the native library is available
+        if get_native_lib() is not None:
+            ds_ref = intaglio.ingest_fragments(paths["sorted"], barcodes, chrom_sizes, leaf_bp=256, min_leaf_count=1)
+            assert np.array_equal(ds_ref.cell_collisions, oracle_coll), (
+                f"Sorted C++ collisions disagree with brute-force oracle: {ds_ref.cell_collisions.sum()} vs {oracle_coll.sum()}"
+            )
+            z_ref = _compute_diploid_collision_score(ds_ref.cell_nfrag, ds_ref.cell_collisions)
+            for label in ("shuffled", "interleaved", "bc_sorted"):
+                ds_cpp = intaglio.ingest_fragments(paths[label], barcodes, chrom_sizes, leaf_bp=256, min_leaf_count=1)
+                assert np.array_equal(ds_cpp.cell_collisions, oracle_coll), (
+                    f"C++ collision mismatch on {label}: got {ds_cpp.cell_collisions.sum()}, expected {oracle_coll.sum()}"
+                )
+                z_cpp = _compute_diploid_collision_score(ds_cpp.cell_nfrag, ds_cpp.cell_collisions)
+                assert float(np.max(np.abs(z_cpp - z_ref))) == 0.0, f"doublet_collision_z shifted on {label}"
+                assert np.array_equal(ds_ref.X_leaf.toarray(), ds_cpp.X_leaf.toarray())
 
 
 def test_gene_activity_excludes_disjoint_nested_regions():
