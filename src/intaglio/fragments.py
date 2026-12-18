@@ -202,9 +202,11 @@ def _ingest_fragments_python_fallback(
     for flist in per_chr_frags:
         if not flist:
             continue
+        is_sorted = all(flist[k][0] >= flist[k - 1][0] for k in range(1, len(flist)))
+        scan_list = flist if is_sorted else sorted(flist, key=lambda x: (x[0], x[1]))
         last_e1 = np.full(n_cells, -1, dtype=np.int64)
         last_e2 = np.full(n_cells, -1, dtype=np.int64)
-        for s, e, cell in flist:
+        for s, e, cell in scan_list:
             if s < last_e2[cell]:
                 cell_collisions[cell] += 1
             if e >= last_e1[cell]:
